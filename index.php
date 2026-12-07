@@ -340,13 +340,17 @@ elseif ($tab === 'produk'):
 
 <?php
 // ============================================================================
-// TAB 3: TRANSAKSI POS (DENGAN FILTER STATUS, METODE BAYAR, & PENCARIAN)
+// TAB 3: TRANSAKSI POS (DENGAN FILTER TRANSAKSI & FILTER RINCIAN ITEM/DISKON)
 // ============================================================================
 elseif ($tab === 'transaksi'):
-    $can_crud   = ($role === 'Kasir');
-    $cari_trx   = trim($_GET['cari_trx'] ?? '');
-    $st_trx     = $_GET['filter_status_trx'] ?? '';
-    $mtd_trx    = $_GET['filter_metode'] ?? '';
+    $can_crud      = ($role === 'Kasir');
+    $cari_trx      = trim($_GET['cari_trx'] ?? '');
+    $st_trx        = $_GET['filter_status_trx'] ?? '';
+    $mtd_trx       = $_GET['filter_metode'] ?? '';
+
+    $cari_dtl      = trim($_GET['cari_dtl'] ?? '');
+    $filter_diskon = $_GET['filter_diskon'] ?? '';
+    $tgl_mulai_dtl = $_GET['tgl_mulai_dtl'] ?? '';
 
     $sql_trx = "SELECT t.*, pg.nama_lengkap AS nama_kasir, mp.nama_metode
                 FROM transaksi_pos t
@@ -373,6 +377,50 @@ elseif ($tab === 'transaksi'):
     $sql_trx .= " ORDER BY t.id_transaksi ASC";
     $res_trx = empty($p_trx) ? pg_query($conn, $sql_trx) : pg_query_params($conn, $sql_trx, $p_trx);
     $res_mtd = pg_query($conn, "SELECT * FROM metode_pembayaran ORDER BY id_metode");
+
+    // Query Rincian Item Transaksi (DETAIL_TRANSAKSI)
+    $sql_dtl = "SELECT dt.id_transaksi, dt.no_baris, dt.id_barcode, p.nama_produk,
+                       dt.jumlah, dt.harga_satuan, dt.nominal_diskon, dt.subtotal,
+                       t.status_pembayaran
+                FROM detail_transaksi dt
+                JOIN transaksi_pos t ON dt.id_transaksi = t.id_transaksi
+                JOIN pegawai pg ON t.id_pegawai = pg.id_pegawai
+                JOIN produk p ON dt.id_barcode = p.id_barcode
+                WHERE 1=1";
+    $p_dtl = [];
+    $idx = 1;
+    if ($cari_trx !== '') {
+        $sql_dtl .= " AND (t.id_transaksi ILIKE $" . $idx . " OR pg.nama_lengkap ILIKE $" . $idx . ")";
+        $p_dtl[] = "%$cari_trx%";
+        $idx++;
+    }
+    if ($st_trx !== '') {
+        $sql_dtl .= " AND t.status_pembayaran = $" . $idx;
+        $p_dtl[] = $st_trx;
+        $idx++;
+    }
+    if ($mtd_trx !== '') {
+        $sql_dtl .= " AND t.id_metode = $" . $idx;
+        $p_dtl[] = $mtd_trx;
+        $idx++;
+    }
+    if ($cari_dtl !== '') {
+        $sql_dtl .= " AND (p.nama_produk ILIKE $" . $idx . " OR dt.id_barcode ILIKE $" . $idx . " OR dt.id_transaksi ILIKE $" . $idx . ")";
+        $p_dtl[] = "%$cari_dtl%";
+        $idx++;
+    }
+    if ($filter_diskon === 'ada') {
+        $sql_dtl .= " AND dt.nominal_diskon > 0";
+    } elseif ($filter_diskon === 'tidak') {
+        $sql_dtl .= " AND dt.nominal_diskon = 0";
+    }
+    if ($tgl_mulai_dtl !== '') {
+        $sql_dtl .= " AND DATE(t.waktu_transaksi) >= $" . $idx;
+        $p_dtl[] = $tgl_mulai_dtl;
+        $idx++;
+    }
+    $sql_dtl .= " ORDER BY dt.id_transaksi ASC, dt.no_baris ASC";
+    $res_dtl = empty($p_dtl) ? pg_query($conn, $sql_dtl) : pg_query_params($conn, $sql_dtl, $p_dtl);
 ?>
     <div class="card">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
@@ -385,6 +433,10 @@ elseif ($tab === 'transaksi'):
 
         <form method="GET" action="index.php" class="inline-form">
             <input type="hidden" name="tab" value="transaksi">
+            <input type="hidden" name="cari_dtl" value="<?= htmlspecialchars($cari_dtl) ?>">
+            <input type="hidden" name="filter_diskon" value="<?= htmlspecialchars($filter_diskon) ?>">
+            <input type="hidden" name="tgl_mulai_dtl" value="<?= htmlspecialchars($tgl_mulai_dtl) ?>">
+
             <input type="text" name="cari_trx" placeholder="Cari ID Transaksi / Kasir..." value="<?= htmlspecialchars($cari_trx) ?>">
             <select name="filter_status_trx">
                 <option value="">-- Semua Status Bayar --</option>
@@ -399,7 +451,7 @@ elseif ($tab === 'transaksi'):
                 <?php endwhile; ?>
             </select>
             <button type="submit" class="btn btn-primary">Filter</button>
-            <a href="index.php?tab=transaksi" class="btn">Reset</a>
+            <a href="index.php?tab=transaksi" class="btn">Reset Semua</a>
         </form>
 
         <div class="table-wrap">
@@ -439,35 +491,81 @@ elseif ($tab === 'transaksi'):
 
     <div class="card">
         <h2>Rincian Item Transaksi (Tabel DETAIL_TRANSAKSI)</h2>
-        <?php
-        $sql_dtl = "SELECT dt.id_transaksi, dt.no_baris, dt.id_barcode, p.nama_produk, dt.jumlah, dt.harga_satuan, dt.nominal_diskon, dt.subtotal
-                    FROM detail_transaksi dt
-                    JOIN transaksi_pos t ON dt.id_transaksi = t.id_transaksi
-                    JOIN pegawai pg ON t.id_pegawai = pg.id_pegawai
-                    JOIN produk p ON dt.id_barcode = p.id_barcode
-                    WHERE 1=1";
-        $p_dtl = [];
-        $idx = 1;
-        if ($cari_trx !== '') {
-            $sql_dtl .= " AND (t.id_transaksi ILIKE $" . $idx . " OR pg.nama_lengkap ILIKE $" . $idx . ")";
-            $p_dtl[] = "%$cari_trx%";
-            $idx++;
-        }
-        if ($st_trx !== '') {
-            $sql_dtl .= " AND t.status_pembayaran = $" . $idx;
-            $p_dtl[] = $st_trx;
-            $idx++;
-        }
-        if ($mtd_trx !== '') {
-            $sql_dtl .= " AND t.id_metode = $" . $idx;
-            $p_dtl[] = $mtd_trx;
-            $idx++;
-        }
-        $sql_dtl .= " ORDER BY dt.id_transaksi, dt.no_baris";
-        renderTabel($conn, $sql_dtl, $p_dtl);
-        ?>
-    </div>
 
+        <form method="GET" action="index.php" class="inline-form">
+            <input type="hidden" name="tab" value="transaksi">
+            <input type="hidden" name="cari_trx" value="<?= htmlspecialchars($cari_trx) ?>">
+            <input type="hidden" name="filter_status_trx" value="<?= htmlspecialchars($st_trx) ?>">
+            <input type="hidden" name="filter_metode" value="<?= htmlspecialchars($mtd_trx) ?>">
+
+            <input type="text" name="cari_dtl" placeholder="Cari produk / barcode / ID TRX..." value="<?= htmlspecialchars($cari_dtl) ?>" style="min-width:210px;">
+            <select name="filter_diskon">
+                <option value="">-- Semua Status Diskon --</option>
+                <option value="ada" <?= $filter_diskon === 'ada' ? 'selected' : '' ?>>Dengan Diskon (&gt; 0)</option>
+                <option value="tidak" <?= $filter_diskon === 'tidak' ? 'selected' : '' ?>>Tanpa Diskon (= 0)</option>
+            </select>
+            <input type="date" name="tgl_mulai_dtl" value="<?= htmlspecialchars($tgl_mulai_dtl) ?>" title="Dari tanggal transaksi">
+            <button type="submit" class="btn btn-primary">Filter Item</button>
+            <a href="index.php?tab=transaksi" class="btn">Reset</a>
+        </form>
+
+        <div class="table-wrap">
+            <table>
+                <tr>
+                    <th>ID Transaksi</th>
+                    <th>No. Baris</th>
+                    <th>ID Barcode</th>
+                    <th>Nama Produk</th>
+                    <th>Jumlah</th>
+                    <th>Harga Satuan</th>
+                    <th>Nominal Diskon</th>
+                    <th>Subtotal</th>
+                    <th>Status TRX</th>
+                </tr>
+                <?php
+                $total_qty_sah = 0;
+                $total_diskon_sah = 0;
+                if (pg_num_rows($res_dtl) === 0):
+                ?>
+                    <tr><td colspan="9" style="text-align:center;"><em>Tidak ada rincian item sesuai filter.</em></td></tr>
+                <?php
+                else:
+                    while ($d = pg_fetch_assoc($res_dtl)):
+                        if ($d['status_pembayaran'] !== 'Dibatalkan') {
+                            $total_qty_sah += (float)$d['jumlah'];
+                            $total_diskon_sah += (float)$d['nominal_diskon'];
+                        }
+                ?>
+                    <tr>
+                        <td><code><?= htmlspecialchars($d['id_transaksi']) ?></code></td>
+                        <td><?= htmlspecialchars($d['no_baris']) ?></td>
+                        <td><code><?= htmlspecialchars($d['id_barcode']) ?></code></td>
+                        <td><?= htmlspecialchars($d['nama_produk']) ?></td>
+                        <td><?= htmlspecialchars($d['jumlah']) ?></td>
+                        <td>Rp <?= number_format((float)$d['harga_satuan'], 0, ',', '.') ?></td>
+                        <td>
+                            <?php if ((float)$d['nominal_diskon'] > 0): ?>
+                                <strong style="color:#16a34a;">Rp <?= number_format((float)$d['nominal_diskon'], 0, ',', '.') ?></strong>
+                            <?php else: ?>
+                                Rp 0
+                            <?php endif; ?>
+                        </td>
+                        <td><strong>Rp <?= number_format((float)$d['subtotal'], 0, ',', '.') ?></strong></td>
+                        <td><?= htmlspecialchars($d['status_pembayaran']) ?></td>
+                    </tr>
+                <?php
+                    endwhile;
+                endif;
+                ?>
+            </table>
+        </div>
+
+        <div style="margin-top:10px; font-size:13px; color:#334155;">
+            <strong>Rekap Filter Aktif (Transaksi Tidak Dibatalkan):</strong>
+            Total Kuantitas Terjual = <strong><?= number_format($total_qty_sah, 2, ',', '.') ?></strong> |
+            Total Potongan Diskon = <strong>Rp <?= number_format($total_diskon_sah, 0, ',', '.') ?></strong>
+        </div>
+    </div>
 <?php
 // ============================================================================
 // TAB 4: KERANJANG PESANAN ULANG (DENGAN FILTER STATUS & PEMASOK)

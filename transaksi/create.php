@@ -10,11 +10,13 @@ $default_id = 'TRX' . str_pad((string)$next_num, 4, '0', STR_PAD_LEFT);
 $metode_res = pg_query($conn, "SELECT * FROM metode_pembayaran ORDER BY id_metode");
 $produk_res = pg_query($conn, "SELECT p.id_barcode, p.nama_produk, p.kategori_produk, p.harga_jual, p.stok_saat_ini,
                                       COALESCE(ed.jml_ed, 0) AS jml_ed,
+                                      COALESCE(ed.jml_hampir_ed, 0) AS jml_hampir_ed,
                                       COALESCE(ed.jml_valid, 0) AS jml_valid
                                FROM produk p
                                LEFT JOIN (
                                    SELECT id_barcode,
                                           SUM(CASE WHEN tanggal_kedaluwarsa IS NOT NULL AND tanggal_kedaluwarsa < CURRENT_DATE THEN 1 ELSE 0 END) AS jml_ed,
+                                          SUM(CASE WHEN tanggal_kedaluwarsa IS NOT NULL AND tanggal_kedaluwarsa >= CURRENT_DATE AND (tanggal_kedaluwarsa - CURRENT_DATE) <= 30 THEN 1 ELSE 0 END) AS jml_hampir_ed,
                                           SUM(CASE WHEN tanggal_kedaluwarsa IS NULL OR tanggal_kedaluwarsa >= CURRENT_DATE THEN 1 ELSE 0 END) AS jml_valid
                                    FROM detail_barang_masuk
                                    GROUP BY id_barcode
@@ -68,7 +70,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                       WHERE p.id_barcode = $1", array($bc));
         $pr = pg_fetch_assoc($pq);
 
-        // Cek status kedaluwarsa batch produk
+        // Validasi status kedaluwarsa batch produk
         if ((int)$pr['jml_ed'] > 0 && (int)$pr['jml_valid'] === 0) {
             $error = "Transaksi ditolak: Seluruh batch untuk produk '" . $pr['nama_produk'] . "' sudah melewati tanggal kedaluwarsa.";
             break;
@@ -77,12 +79,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         $harga_satuan = (float)$pr['harga_jual'];
-        $subtotal = ($qty * $harga_satuan) - $dsc;
-
-        if ($subtotal <= 0) {
-            $error = "Subtotal untuk " . $pr['nama_produk'] . " harus lebih dari 0.";
+        if ($dsc < 0 || $dsc >= ($qty * $harga_satuan)) {
+            $error = "Nominal diskon untuk " . $pr['nama_produk'] . " tidak valid (harus >= 0 dan lebih kecil dari total harga item).";
             break;
         }
+
+        $subtotal = ($qty * $harga_satuan) - $dsc;
+
         if ($pr['kategori_produk'] !== 'Layanan' && $status_pembayaran === 'Lunas' && (float)$pr['stok_saat_ini'] < $qty) {
             $error = "Stok " . $pr['nama_produk'] . " tidak mencukupi (tersedia: " . $pr['stok_saat_ini'] . ").";
             break;
@@ -155,6 +158,10 @@ include __DIR__ . '/../layout/header.php';
     <h2>Buat Transaksi Penjualan Baru (Kasir: <?= htmlspecialchars($_SESSION['nama_lengkap']) ?>)</h2>
     <?php if ($error !== ''): ?><div class="alert alert-error"><?= htmlspecialchars($error) ?></div><?php endif; ?>
 
+    <div class="alert alert-info" style="margin-bottom:14px;">
+        <strong>Panduan Diskon Kedaluwarsa:</strong> Periksa fisik produk yang dibawa pembeli. Jika produk termasuk <em>batch</em> yang mendekati kedaluwarsa, centang kolom <strong>Batch Mendekati ED</strong> untuk menerapkan diskon asumsi <strong>5%</strong> secara otomatis (nominal tetap dapat diedit manual jika ada kesepakatan khusus dengan UMKM/toko).
+    </div>
+
     <form method="POST" action="">
         <div class="form-grid">
             <div class="form-group">
@@ -179,44 +186,125 @@ include __DIR__ . '/../layout/header.php';
         </div>
 
         <h3>Rincian Item Belanja (Isi minimal Baris 1)</h3>
-        <table>
-            <tr>
-                <th>No.</th>
-                <th>Pilih Produk</th>
-                <th>Jumlah (Qty / Kg)</th>
-                <th>Nominal Diskon (Rp)</th>
-            </tr>
-            <?php for ($baris = 1; $baris <= 3; $baris++): ?>
-            <tr>
-                <td><?= $baris ?></td>
-                <td>
-                    <select name="id_barcode[]" <?= $baris === 1 ? 'required' : '' ?>>
-                        <option value="">-- Pilih Produk --</option>
-                        <?php foreach ($produk_list as $p): ?>
-                            <?php
-                            $label_ed = '';
-                            if ((int)$p['jml_ed'] > 0 && (int)$p['jml_valid'] === 0) {
-                                $label_ed = ' [KEDALUWARSA - Diblokir]';
-                            } elseif ((int)$p['jml_ed'] > 0) {
-                                $label_ed = ' [Peringatan: Ada Batch Kedaluwarsa]';
-                            }
-                            ?>
-                            <option value="<?= $p['id_barcode'] ?>">
-                                <?= htmlspecialchars($p['nama_produk']) ?> — Rp <?= number_format((float)$p['harga_jual'], 0, ',', '.') ?>
-                                (<?= $p['stok_saat_ini'] !== null ? 'Stok: ' . $p['stok_saat_ini'] : 'Layanan' ?>)<?= $label_ed ?>
-                            </option>
-                        <?php endforeach; ?>
-                    </select>
-                </td>
-                <td><input type="number" step="0.01" min="0" name="jumlah[]" value="<?= $baris === 1 ? '1' : '' ?>"></td>
-                <td><input type="number" step="0.01" min="0" name="diskon[]" value="0"></td>
-            </tr>
-            <?php endfor; ?>
-        </table>
+        <div class="table-wrap">
+            <table id="tabel-item-trx">
+                <tr>
+                    <th>No.</th>
+                    <th>Pilih Produk</th>
+                    <th style="width:110px;">Jumlah</th>
+                    <th style="width:190px;">Batch Mendekati ED?</th>
+                    <th style="width:160px;">Nominal Diskon (Rp)</th>
+                    <th style="width:150px;">Estimasi Subtotal</th>
+                </tr>
+                <?php for ($baris = 1; $baris <= 3; $baris++): ?>
+                <tr class="baris-item">
+                    <td><?= $baris ?></td>
+                    <td>
+                        <select name="id_barcode[]" class="sel-produk" onchange="onProdukAtauQtyChange(this)" <?= $baris === 1 ? 'required' : '' ?>>
+                            <option value="" data-harga="0">-- Pilih Produk --</option>
+                            <?php foreach ($produk_list as $p): ?>
+                                <?php
+                                $label_ed = '';
+                                if ((int)$p['jml_ed'] > 0 && (int)$p['jml_valid'] === 0) {
+                                    $label_ed = ' [KEDALUWARSA - Diblokir]';
+                                } elseif ((int)$p['jml_ed'] > 0) {
+                                    $label_ed = ' [Peringatan: Ada Batch Kedaluwarsa]';
+                                } elseif ((int)$p['jml_hampir_ed'] > 0) {
+                                    $label_ed = ' [Ada Batch Mendekati ED]';
+                                }
+                                ?>
+                                <option value="<?= $p['id_barcode'] ?>" data-harga="<?= (float)$p['harga_jual'] ?>">
+                                    <?= htmlspecialchars($p['nama_produk']) ?> — Rp <?= number_format((float)$p['harga_jual'], 0, ',', '.') ?>
+                                    (<?= $p['stok_saat_ini'] !== null ? 'Stok: ' . $p['stok_saat_ini'] : 'Layanan' ?>)<?= $label_ed ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </td>
+                    <td>
+                        <input type="number" step="0.01" min="0" name="jumlah[]" class="inp-qty"
+                               value="<?= $baris === 1 ? '1' : '' ?>" oninput="onProdukAtauQtyChange(this)">
+                    </td>
+                    <td>
+                        <label style="font-weight:normal; cursor:pointer; display:flex; align-items:center; gap:6px; margin:0;">
+                            <input type="checkbox" class="chk-ed" style="width:auto;" onchange="onCheckboxEdChange(this)">
+                            <span>Ya (Diskon 5%)</span>
+                        </label>
+                    </td>
+                    <td>
+                        <input type="number" step="0.01" min="0" name="diskon[]" class="inp-diskon"
+                               value="0" oninput="hitungSemuaSubtotal()">
+                    </td>
+                    <td class="cell-subtotal" style="font-weight:bold;">Rp 0</td>
+                </tr>
+                <?php endfor; ?>
+                <tr>
+                    <td colspan="5" style="text-align:right; font-weight:bold;">Estimasi Total Pembayaran:</td>
+                    <td id="cell-grand-total" style="font-weight:bold; color:#16a34a;">Rp 0</td>
+                </tr>
+            </table>
+        </div>
 
         <button type="submit" class="btn btn-primary">Simpan Transaksi</button>
         <a href="<?= BASE_URL ?>/index.php?tab=transaksi" class="btn">Batal</a>
     </form>
 </div>
+
+<script>
+function formatRupiah(angka) {
+    return 'Rp ' + Math.round(angka).toLocaleString('id-ID');
+}
+
+function terapkanDiskonOtomatis(row) {
+    const sel = row.querySelector('.sel-produk');
+    const opt = sel.options[sel.selectedIndex];
+    const harga = parseFloat(opt ? opt.getAttribute('data-harga') : '0') || 0;
+    const qty = parseFloat(row.querySelector('.inp-qty').value) || 0;
+    const chk = row.querySelector('.chk-ed');
+    const inpDiskon = row.querySelector('.inp-diskon');
+
+    if (chk.checked) {
+        const diskon5Persen = Math.round(harga * qty * 0.05);
+        inpDiskon.value = diskon5Persen;
+    } else {
+        inpDiskon.value = 0;
+    }
+}
+
+function onCheckboxEdChange(checkbox) {
+    const row = checkbox.closest('tr');
+    terapkanDiskonOtomatis(row);
+    hitungSemuaSubtotal();
+}
+
+function onProdukAtauQtyChange(el) {
+    const row = el.closest('tr');
+    const chk = row.querySelector('.chk-ed');
+    if (chk.checked) {
+        terapkanDiskonOtomatis(row);
+    }
+    hitungSemuaSubtotal();
+}
+
+function hitungSemuaSubtotal() {
+    let grandTotal = 0;
+    document.querySelectorAll('#tabel-item-trx tr.baris-item').forEach(function(row) {
+        const sel = row.querySelector('.sel-produk');
+        const opt = sel.options[sel.selectedIndex];
+        const harga = parseFloat(opt ? opt.getAttribute('data-harga') : '0') || 0;
+        const qty = parseFloat(row.querySelector('.inp-qty').value) || 0;
+        const diskon = parseFloat(row.querySelector('.inp-diskon').value) || 0;
+
+        let subtotal = 0;
+        if (sel.value !== '' && qty > 0) {
+            subtotal = Math.max(0, (harga * qty) - diskon);
+        }
+        row.querySelector('.cell-subtotal').textContent = formatRupiah(subtotal);
+        grandTotal += subtotal;
+    });
+    document.getElementById('cell-grand-total').textContent = formatRupiah(grandTotal);
+}
+
+document.addEventListener('DOMContentLoaded', hitungSemuaSubtotal);
+</script>
 
 <?php include __DIR__ . '/../layout/footer.php'; ?>
