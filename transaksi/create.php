@@ -2,20 +2,33 @@
 require_once __DIR__ . '/../config/db.php';
 cekRole(['Kasir']);
 
-// Buat ID Transaksi otomatis berikutnya
 $last_res = pg_query($conn, "SELECT id_transaksi FROM transaksi_pos ORDER BY id_transaksi DESC LIMIT 1");
 $last_row = $last_res ? pg_fetch_assoc($last_res) : null;
 $next_num = $last_row ? ((int)substr($last_row['id_transaksi'], 3) + 1) : 1;
 $default_id = 'TRX' . str_pad((string)$next_num, 4, '0', STR_PAD_LEFT);
 
 $metode_res = pg_query($conn, "SELECT * FROM metode_pembayaran ORDER BY id_metode");
-$produk_res = pg_query($conn, "SELECT id_barcode, nama_produk, kategori_produk, harga_jual, stok_saat_ini FROM produk WHERE status_aktif = TRUE ORDER BY nama_produk");
+$produk_res = pg_query($conn, "SELECT p.id_barcode, p.nama_produk, p.kategori_produk, p.harga_jual, p.stok_saat_ini,
+                                      COALESCE(ed.jml_ed, 0) AS jml_ed,
+                                      COALESCE(ed.jml_valid, 0) AS jml_valid
+                               FROM produk p
+                               LEFT JOIN (
+                                   SELECT id_barcode,
+                                          SUM(CASE WHEN tanggal_kedaluwarsa IS NOT NULL AND tanggal_kedaluwarsa < CURRENT_DATE THEN 1 ELSE 0 END) AS jml_ed,
+                                          SUM(CASE WHEN tanggal_kedaluwarsa IS NULL OR tanggal_kedaluwarsa >= CURRENT_DATE THEN 1 ELSE 0 END) AS jml_valid
+                                   FROM detail_barang_masuk
+                                   GROUP BY id_barcode
+                               ) ed ON p.id_barcode = ed.id_barcode
+                               WHERE p.status_aktif = TRUE
+                               ORDER BY p.nama_produk");
 $produk_list = [];
 while ($p = pg_fetch_assoc($produk_res)) {
     $produk_list[] = $p;
 }
 
 $error = '';
+$peringatan_ed = [];
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $id_transaksi      = trim($_POST['id_transaksi']);
     $id_metode         = $_POST['id_metode'];
@@ -41,9 +54,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             break;
         }
 
-        // Ambil harga jual & stok terbaru dari database
-        $pq = pg_query_params($conn, "SELECT nama_produk, kategori_produk, harga_jual, stok_saat_ini FROM produk WHERE id_barcode = $1", array($bc));
+        $pq = pg_query_params($conn, "SELECT p.nama_produk, p.kategori_produk, p.harga_jual, p.stok_saat_ini,
+                                             COALESCE(ed.jml_ed, 0) AS jml_ed,
+                                             COALESCE(ed.jml_valid, 0) AS jml_valid
+                                      FROM produk p
+                                      LEFT JOIN (
+                                          SELECT id_barcode,
+                                                 SUM(CASE WHEN tanggal_kedaluwarsa IS NOT NULL AND tanggal_kedaluwarsa < CURRENT_DATE THEN 1 ELSE 0 END) AS jml_ed,
+                                                 SUM(CASE WHEN tanggal_kedaluwarsa IS NULL OR tanggal_kedaluwarsa >= CURRENT_DATE THEN 1 ELSE 0 END) AS jml_valid
+                                          FROM detail_barang_masuk
+                                          GROUP BY id_barcode
+                                      ) ed ON p.id_barcode = ed.id_barcode
+                                      WHERE p.id_barcode = $1", array($bc));
         $pr = pg_fetch_assoc($pq);
+
+        // Cek status kedaluwarsa batch produk
+        if ((int)$pr['jml_ed'] > 0 && (int)$pr['jml_valid'] === 0) {
+            $error = "Transaksi ditolak: Seluruh batch untuk produk '" . $pr['nama_produk'] . "' sudah melewati tanggal kedaluwarsa.";
+            break;
+        } elseif ((int)$pr['jml_ed'] > 0 && (int)$pr['jml_valid'] > 0) {
+            $peringatan_ed[] = $pr['nama_produk'];
+        }
+
         $harga_satuan = (float)$pr['harga_jual'];
         $subtotal = ($qty * $harga_satuan) - $dsc;
 
@@ -101,7 +133,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if ($ok) {
             pg_query($conn, "COMMIT");
-            $_SESSION['flash_sukses'] = "Transaksi <strong>" . htmlspecialchars($id_transaksi) . "</strong> berhasil disimpan (Total: Rp " . number_format($total_harga, 0, ',', '.') . ")!";
+            $msg = "Transaksi <strong>" . htmlspecialchars($id_transaksi) . "</strong> berhasil disimpan (Total: Rp " . number_format($total_harga, 0, ',', '.') . ")!";
+            if (!empty($peringatan_ed)) {
+                $msg .= " <strong>Perhatian:</strong> Produk <em>" . htmlspecialchars(implode(', ', $peringatan_ed)) . "</em> memiliki batch lama yang kedaluwarsa; pastikan barang yang diberikan ke pembeli berasal dari batch yang masih aman.";
+            }
+            $_SESSION['flash_sukses'] = $msg;
             header("Location: " . BASE_URL . "/index.php?tab=transaksi");
             exit;
         } else {
@@ -157,9 +193,17 @@ include __DIR__ . '/../layout/header.php';
                     <select name="id_barcode[]" <?= $baris === 1 ? 'required' : '' ?>>
                         <option value="">-- Pilih Produk --</option>
                         <?php foreach ($produk_list as $p): ?>
+                            <?php
+                            $label_ed = '';
+                            if ((int)$p['jml_ed'] > 0 && (int)$p['jml_valid'] === 0) {
+                                $label_ed = ' [KEDALUWARSA - Diblokir]';
+                            } elseif ((int)$p['jml_ed'] > 0) {
+                                $label_ed = ' [Peringatan: Ada Batch Kedaluwarsa]';
+                            }
+                            ?>
                             <option value="<?= $p['id_barcode'] ?>">
                                 <?= htmlspecialchars($p['nama_produk']) ?> — Rp <?= number_format((float)$p['harga_jual'], 0, ',', '.') ?>
-                                (<?= $p['stok_saat_ini'] !== null ? 'Stok: ' . $p['stok_saat_ini'] : 'Layanan' ?>)
+                                (<?= $p['stok_saat_ini'] !== null ? 'Stok: ' . $p['stok_saat_ini'] : 'Layanan' ?>)<?= $label_ed ?>
                             </option>
                         <?php endforeach; ?>
                     </select>
